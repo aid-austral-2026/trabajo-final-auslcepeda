@@ -1,0 +1,10 @@
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+index_files/
+*_cache/
+/.quarto/
+
+# Se reconstruye desde las partes .part (ver scripts/01_preparacion.R)
+datos_crudos/DOB_Permit_Issuance_2010_2017.csv.gz

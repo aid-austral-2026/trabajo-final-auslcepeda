@@ -1,0 +1,675 @@
+---
+title: "¿Las obras de construcción mueven a las ratas de Nueva York?"
+subtitle: "Permisos de obra y avistajes de ratas en NYC, 2010-2017"
+author: "Leandro Esteban Cepeda"
+date: today
+date-format: long
+lang: es
+toc: true
+toc-depth: 2
+number-sections: true
+format:
+  html:
+    embed-resources: true
+    theme: cosmo
+    code-fold: true
+    code-summary: "Ver código"
+execute:
+  echo: true
+  message: false
+  warning: false
+fig-align: center
+editor: source
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+# Paquetes utilizados
+library(tidyverse)  # lectura, manejo de datos y gráficos (ggplot2, lubridate)
+library(plotly)     # gráficos interactivos
+library(sf)         # datos geográficos
+library(leaflet)    # mapas interactivos
+library(leaflet.extras)  # mapa de calor (addHeatmap)
+library(htmltools)  # etiquetas HTML en los mapas
+library(DT)         # tablas interactivas
+library(hexbin)     # celdas hexagonales para geom_hex()
+
+theme_set(theme_bw())
+
+# Se leen los datos ya procesados por scripts/01_preparacion.R.
+# Si no existen (por ejemplo, en un clon nuevo del repo), se generan.
+if (!file.exists("datos_procesados/zonas.rds")) {
+  source("scripts/01_preparacion.R")
+}
+ratas   <- read_rds("datos_procesados/ratas.rds")
+obras   <- read_rds("datos_procesados/obras.rds")
+panel   <- read_rds("datos_procesados/panel_zip_mes.rds")
+zonas   <- read_rds("datos_procesados/zonas.rds")
+calidad <- read_rds("datos_procesados/resumen_calidad.rds")
+
+# Formato de números con punto de miles, para el texto
+num <- function(x) format(x, big.mark = ".", decimal.mark = ",")
+```
+
+## Introducción
+
+Este trabajo nació de una jornada de capacitación en la empresa familiar de
+control de plagas en la que trabajo. Durante la jornada surgió el caso de
+Nueva York, una ciudad con un problema crónico de roedores, y una idea muy
+difundida en el oficio: las demoliciones y las excavaciones destruyen
+madrigueras y empujan a las ratas hacia las manzanas vecinas.
+
+Con esa inquietud busqué datos en Kaggle y encontré un análisis que cruza
+permisos de obra con avistajes de ratas
+([*NYC Building Permits: Will you Encounter Rats?*](https://www.kaggle.com/code/sazack/nyc-building-permits-will-you-encounter-rats)).
+Ese trabajo compara la cantidad de permisos y de avistajes por distrito y
+concluye que ambos van de la mano, pero tiene limitaciones (ver
+@sec-antecedente) que este trabajo intenta superar con datos abiertos de la
+Ciudad de Nueva York.
+
+**Pregunta:** ¿las zonas y los meses con más obras de demolición y de
+construcción nueva registran más avistajes de ratas?
+
+## Materiales y métodos
+
+### Selección de los datos
+
+Se usaron dos conjuntos de datos abiertos de la Ciudad de Nueva York:
+
+| Conjunto | Fuente | Período | Registros | Variables |
+|---|---|---|---|---|
+| Avistajes de ratas (reclamos al 311) | [Kaggle / NYC 311](https://www.kaggle.com/datasets/new-york-city/nyc-rat-sightings) | 01/2010 – 09/2017 | `r num(calidad$ratas_crudas)` | `r calidad$ratas_columnas` |
+| Permisos de obra (DOB Permit Issuance) | [NYC Open Data](https://data.cityofnewyork.us/Housing-Development/DOB-Permit-Issuance/ipu4-2q9a) | 01/2010 – 12/2017 | `r num(calidad$permisos_crudos)` | `r calidad$permisos_columnas` |
+| Zonas postales con población (MODZCTA) | [NYC Open Data](https://data.cityofnewyork.us/Health/Modified-Zip-Code-Tabulation-Areas-MODZCTA-/pri4-ifjk) | — | `r calidad$zonas` | 4 |
+
+<!-- LEC: describir brevemente qué es un reclamo al 311 y qué es un permiso
+del DOB; los tipos de trabajo (DM, NB, A1-A3). -->
+
+Los permisos se descargaron de la API de NYC Open Data filtrando los años
+2010 a 2017, para que coincidan con el período de los avistajes. Se
+excluyeron las columnas con datos personales (nombres, teléfonos y domicilios
+de permisionarios y propietarios), que no aportan al análisis. El detalle de
+la descarga está en `datos_crudos/README.md`.
+
+### Limpieza
+
+```{r}
+#| label: tbl-calidad
+#| tbl-cap: "Resultado de los controles de calidad."
+
+tibble(
+  Control = c("Fechas no interpretables", "ZIP inválido o faltante",
+              "Coordenadas faltantes o fuera de NYC", "Registros duplicados",
+              "Registros en el período común"),
+  Ratas = c(calidad$ratas_fecha_na, calidad$ratas_zip_na,
+            calidad$ratas_coord_na, calidad$ratas_duplicadas,
+            calidad$ratas_finales),
+  Permisos = c(calidad$permisos_fecha_na, calidad$permisos_zip_na,
+               calidad$permisos_coord_na, NA, calidad$permisos_finales)
+) |>
+  mutate(across(c(Ratas, Permisos), num)) |>
+  knitr::kable()
+```
+
+Los pasos de limpieza, implementados en `scripts/01_preparacion.R`, fueron:
+
+1. **Período común.** Se recortaron ambos conjuntos a enero de 2010 –
+   agosto de 2017, el último mes completo de los avistajes.
+2. **Fechas.** Los permisos traen las fechas como texto en dos formatos
+   (`MM/DD/AAAA` y `AAAA-MM-DD`); se unificaron con `lubridate`.
+3. **Ubicación.** Se normalizaron los códigos postales a 5 dígitos y se
+   descartaron las coordenadas fuera de la ciudad.
+4. **Permisos y obras.** Un mismo trabajo tiene varios permisos
+   (`r num(calidad$permisos_finales)` permisos corresponden a
+   `r num(calidad$trabajos)` trabajos). Para medir obras, cada trabajo se
+   cuenta una vez, en el mes de su primer permiso.
+5. **Variable `residential`.** Vale "YES" o está vacía. A diferencia del
+   análisis de referencia, no se asumió que vacío significa "no
+   residencial".
+6. **Panel.** Se armó una tabla de conteos por código postal y mes
+   (`r calidad$panel_zips` ZIP × `r calidad$panel_meses` meses), con ceros
+   en los meses sin eventos.
+7. **Zonas y población.** Los ZIP se agruparon en las `r calidad$zonas`
+   zonas postales de MODZCTA, que tienen límites geográficos y población
+   estimada. Así se calcularon tasas cada 10.000 habitantes.
+   `r num(calidad$ratas_sin_zona)` avistajes quedaron en ZIP sin zona
+   asignada (ZIP de casillas postales o de edificios puntuales).
+
+### Análisis
+
+La exploración combinó medidas descriptivas, series de tiempo y mapas. Para
+medir asociaciones se usó la correlación de Spearman, que no supone relaciones
+lineales y es robusta a valores extremos, algo frecuente en datos de conteo.
+
+Como las zonas postales difieren mucho en tamaño, las comparaciones entre zonas
+se hicieron con **tasas cada 10.000 habitantes**. Para la relación en el tiempo
+se compararon las variaciones de cada zona respecto de su propio promedio y
+del promedio de la ciudad en ese mes. Así se descuentan el tamaño de la zona,
+la estacionalidad y la tendencia general, y se evalúan rezagos de 0 a 6 meses
+entre las demoliciones y los avistajes.
+
+## Resultados
+
+### ¿Cuántas ratas y cuántas obras hay en cada distrito?
+
+```{r}
+#| label: tbl-distritos
+#| tbl-cap: "Avistajes, demoliciones y obras nuevas por distrito (2010-2017)."
+
+panel |>
+  filter(!is.na(borough)) |>
+  group_by(Distrito = borough) |>
+  summarise(
+    Avistajes      = sum(ratas),
+    Demoliciones   = sum(obras_DM),
+    `Obras nuevas` = sum(obras_NB),
+    `ZIP`          = n_distinct(zip)
+  ) |>
+  mutate(`Avistajes por demolición` = round(Avistajes / Demoliciones, 1)) |>
+  arrange(desc(Avistajes)) |>
+  knitr::kable(format.args = list(big.mark = ".", decimal.mark = ","))
+```
+
+<!-- LEC: comentar. Queens tiene más demoliciones que Brooklyn pero muchas
+menos ratas: la relación por distrito no es directa. -->
+
+### Evolución en el tiempo
+
+```{r}
+#| label: fig-serie
+#| fig-cap: "Avistajes de ratas y obras (demoliciones y obras nuevas) por mes."
+
+serie <- panel |>
+  group_by(mes) |>
+  summarise(Avistajes = sum(ratas),
+            `Demoliciones + obras nuevas` = sum(obras_DM + obras_NB)) |>
+  pivot_longer(-mes, names_to = "serie", values_to = "cantidad")
+
+grafico_serie <- ggplot(serie) +
+  aes(x = mes, y = cantidad, color = serie) +
+  geom_line() +
+  scale_color_brewer(palette = "Dark2") +
+  labs(x = NULL, y = "Cantidad por mes", color = NULL)
+
+ggplotly(grafico_serie)
+```
+
+```{r}
+#| label: fig-estacionalidad
+#| fig-cap: "Distribución de los avistajes mensuales según el mes del año."
+
+panel |>
+  group_by(anio, mes_num) |>
+  summarise(ratas = sum(ratas), .groups = "drop") |>
+  ggplot() +
+  aes(x = factor(mes_num, labels = month.abb), y = ratas) +
+  geom_boxplot(fill = "#1B9E77", alpha = 0.6) +
+  labs(x = "Mes", y = "Avistajes en el mes")
+```
+
+```{r}
+#| label: calculo-estacionalidad
+#| include: false
+
+# Mediana de avistajes por mes del año
+estacional <- panel |>
+  group_by(anio, mes_num) |>
+  summarise(ratas = sum(ratas), .groups = "drop") |>
+  group_by(mes_num) |>
+  summarise(mediana = median(ratas))
+mes_min <- estacional |> slice_min(mediana, n = 1)
+mes_max <- estacional |> slice_max(mediana, n = 1)
+meses_es <- c("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
+              "agosto", "septiembre", "octubre", "noviembre", "diciembre")
+```
+
+Los avistajes tienen una estacionalidad marcada (@fig-estacionalidad). La
+mediana mensual va de `r num(round(mes_min$mediana))` avistajes en
+`r meses_es[mes_min$mes_num]` a `r num(round(mes_max$mediana))` en
+`r meses_es[mes_max$mes_num]`: en verano se registran más del doble que en
+invierno.
+
+### ¿Dónde se ven las ratas?
+
+```{r}
+#| label: fig-tipo-lugar
+#| fig-cap: "Tipos de lugar más frecuentes en los reclamos."
+
+ratas |>
+  filter(!is.na(tipo_lugar)) |>
+  mutate(tipo_lugar = fct_lump_n(tipo_lugar, n = 8, other_level = "Otros")) |>
+  ggplot() +
+  aes(y = fct_rev(fct_infreq(tipo_lugar))) +
+  geom_bar(fill = "#D95F02") +
+  labs(x = "Avistajes", y = NULL)
+```
+
+```{r}
+#| label: fig-densidad
+#| fig-cap: "Densidad de avistajes de ratas (celdas hexagonales)."
+
+ratas |>
+  filter(!is.na(lat)) |>
+  ggplot() +
+  aes(x = lon, y = lat) +
+  geom_hex(bins = 70) +
+  scale_fill_viridis_c(option = "inferno", trans = "log10") +
+  coord_quickmap() +
+  labs(x = "Longitud", y = "Latitud", fill = "Avistajes")
+```
+
+```{r}
+#| label: fig-calor
+#| fig-cap: "Mapa de calor de los avistajes de ratas."
+
+ratas |>
+  filter(!is.na(lat)) |>
+  leaflet() |>
+  addProviderTiles("Esri.WorldGrayCanvas") |>
+  addHeatmap(lng = ~lon, lat = ~lat, intensity = ~1, radius = 8, blur = 12,
+             max = 0.05)
+```
+
+```{r}
+#| label: fig-mapa-obras
+#| fig-cap: "Demoliciones (rojo) y obras nuevas (azul). Hacer zoom para ver cada obra."
+
+paleta_obras <- colorFactor(c("#D7191C", "#2C7BB6"), domain = c("DM", "NB"))
+
+obras |>
+  mutate(texto = paste0("<b>", if_else(job_type == "DM", "Demolición",
+                                       "Obra nueva"),
+                        "</b><br>", nta, "<br>", format(fecha, "%d/%m/%Y"))) |>
+  leaflet() |>
+  addProviderTiles("Esri.WorldImagery") |>
+  addCircleMarkers(
+    lng = ~lon, lat = ~lat, radius = 3, stroke = FALSE, fillOpacity = 0.7,
+    color = ~paleta_obras(job_type), popup = ~texto,
+    clusterOptions = markerClusterOptions()
+  )
+```
+
+### ¿Más obras, más ratas?
+
+Los totales por zona dependen de cuánta gente vive en cada una. Para
+compararlas, se calcularon tasas cada 10.000 habitantes.
+
+```{r}
+#| label: fig-coropleta
+#| fig-cap: "Avistajes de ratas cada 10.000 habitantes por zona postal, 2010-2017."
+
+ggplot(zonas) +
+  aes(fill = tasa_ratas) +
+  geom_sf(color = "white", linewidth = 0.1) +
+  scale_fill_gradient(low = "#FFF5EB", high = "#7F2704",
+                      na.value = "grey85") +
+  labs(fill = "Avistajes\ncada 10.000 hab.") +
+  theme_void()
+```
+
+```{r}
+#| label: fig-capas
+#| fig-cap: "Avistajes y demoliciones cada 10.000 habitantes. Elegir la capa en el menú."
+
+textos_zonas <- paste0(
+  "<b>Zona:</b> ", zonas$modzcta,
+  "<br><b>Población:</b> ", num(zonas$poblacion),
+  "<br><b>Avistajes c/10.000 hab.:</b> ", round(zonas$tasa_ratas, 1),
+  "<br><b>Demoliciones c/10.000 hab.:</b> ", round(zonas$tasa_demoliciones, 1)
+)
+
+paleta_ratas <- colorNumeric("Oranges", domain = zonas$tasa_ratas,
+                             na.color = "transparent")
+paleta_dm    <- colorNumeric("Reds", domain = zonas$tasa_demoliciones,
+                             na.color = "transparent")
+
+zonas |>
+  leaflet() |>
+  addProviderTiles("OpenStreetMap.Mapnik") |>
+  addPolygons(fillColor = ~paleta_ratas(tasa_ratas), color = "white",
+              weight = 1, fillOpacity = 0.7, group = "Avistajes",
+              label = ~lapply(as.list(textos_zonas), HTML)) |>
+  addPolygons(fillColor = ~paleta_dm(tasa_demoliciones), color = "white",
+              weight = 1, fillOpacity = 0.7, group = "Demoliciones",
+              label = ~lapply(as.list(textos_zonas), HTML)) |>
+  addLayersControl(baseGroups = c("Avistajes", "Demoliciones"),
+                   options = layersControlOptions(collapsed = FALSE))
+```
+
+```{r}
+#| label: calculo-zonas
+#| include: false
+
+# Tabla de zonas sin geometría, con superficie y densidad de población.
+# Se excluyen las zonas sin población (parques, aeropuertos).
+zonas_tasas <- zonas |>
+  mutate(km2 = as.numeric(st_area(geometry)) / 1e6) |>
+  st_drop_geometry() |>
+  filter(!is.na(tasa_ratas), !is.na(borough)) |>
+  mutate(densidad = poblacion / km2)
+
+#' Correlación de Spearman redondeada a 2 decimales.
+#'
+#' @param x,y Vectores numéricos de igual longitud.
+#' @return Coeficiente de correlación de Spearman.
+spearman <- function(x, y) round(cor(x, y, method = "spearman"), 2)
+
+#' Formatea un coeficiente con dos decimales y coma decimal (ej. "0,70").
+#'
+#' @param x Número.
+#' @return Texto.
+coef_txt <- function(x) format(x, nsmall = 2, decimal.mark = ",")
+
+rho_dm_totales  <- spearman(zonas_tasas$ratas, zonas_tasas$demoliciones)
+rho_dm_tasas    <- spearman(zonas_tasas$tasa_ratas,
+                            zonas_tasas$tasa_demoliciones)
+rho_poblacion   <- spearman(zonas_tasas$ratas, zonas_tasas$poblacion)
+rho_superficie  <- spearman(zonas_tasas$ratas, zonas_tasas$km2)
+rho_densidad    <- spearman(zonas_tasas$tasa_ratas, zonas_tasas$densidad)
+```
+
+@fig-totales-tasas muestra el mismo cruce con dos medidas. Con los totales,
+avistajes y demoliciones tienen una correlación de Spearman de
+`r coef_txt(rho_dm_totales)`. Con las tasas por habitante, la correlación pasa a
+`r coef_txt(rho_dm_tasas)`: la relación aparente se explicaba por el tamaño de las
+zonas.
+
+```{r}
+#| label: fig-totales-tasas
+#| fig-cap: "Avistajes contra demoliciones por zona postal: totales y tasas cada 10.000 habitantes (escala logarítmica)."
+#| fig-width: 9
+#| fig-height: 4.5
+
+bind_rows(
+  zonas_tasas |>
+    transmute(borough, x = demoliciones, y = ratas,
+              medida = "Totales del período"),
+  zonas_tasas |>
+    transmute(borough, x = tasa_demoliciones, y = tasa_ratas,
+              medida = "Cada 10.000 habitantes")
+) |>
+  mutate(medida = fct_inorder(medida)) |>
+  ggplot() +
+  aes(x = x + 0.1, y = y + 0.1) +
+  geom_point(aes(color = borough), alpha = 0.7) +
+  geom_smooth(method = "lm", se = FALSE, color = "grey30", linewidth = 0.6) +
+  scale_x_log10() +
+  scale_y_log10() +
+  scale_color_brewer(palette = "Dark2") +
+  facet_wrap(~ medida, scales = "free") +
+  labs(x = "Demoliciones", y = "Avistajes", color = "Distrito")
+```
+
+```{r}
+#| label: calculo-temporal
+#| include: false
+
+# Series anuales (años completos: 2010-2016)
+anual <- panel |>
+  filter(anio <= 2016) |>
+  group_by(anio) |>
+  summarise(Avistajes = sum(ratas), Demoliciones = sum(obras_DM))
+
+rho_mensual <- panel |>
+  group_by(mes) |>
+  summarise(ratas = sum(ratas), dm = sum(obras_DM)) |>
+  summarise(rho = spearman(ratas, dm)) |>
+  pull(rho)
+
+# Variaciones dentro de cada ZIP: a cada valor se le resta el promedio de su
+# ZIP (quita el tamaño) y después el promedio de la ciudad en ese mes (quita
+# estacionalidad y tendencia). Se usan los ZIP con al menos 50 avistajes.
+#' Resta el promedio por ZIP y luego el promedio por mes.
+#'
+#' @param datos Panel con columnas zip y mes.
+#' @param variable Nombre (string) de la columna a centrar.
+#' @return Vector numérico con las variaciones.
+centrar <- function(datos, variable) {
+  datos |>
+    group_by(zip) |>
+    mutate(v = .data[[variable]] - mean(.data[[variable]], na.rm = TRUE)) |>
+    group_by(mes) |>
+    mutate(v = v - mean(v, na.rm = TRUE)) |>
+    pull(v)
+}
+
+panel_zips <- panel |>
+  group_by(zip) |>
+  filter(sum(ratas) >= 50) |>
+  ungroup()
+
+rezagos <- map_dfr(0:6, \(k) {
+  datos <- panel_zips |>
+    group_by(zip) |>
+    mutate(dm_rezago = lag(obras_DM, k)) |>
+    ungroup() |>
+    filter(!is.na(dm_rezago))
+  tibble(rezago = k,
+         rho = spearman(centrar(datos, "ratas"), centrar(datos, "dm_rezago")))
+})
+```
+
+En el tiempo aparece una trampa. Si se comparan mes a mes los totales de toda
+la ciudad, avistajes y demoliciones tienen una correlación de
+`r coef_txt(rho_mensual)`. Pero entre 2010 y 2016 ambas series crecieron a la par
+(@fig-espuria): los avistajes, un
+`r round(100 * (anual$Avistajes[7] / anual$Avistajes[1] - 1))` %, y las
+demoliciones, un
+`r round(100 * (anual$Demoliciones[7] / anual$Demoliciones[1] - 1))` %. Esa
+tendencia compartida produce una **correlación espuria**.
+
+```{r}
+#| label: fig-espuria
+#| fig-cap: "Evolución anual de avistajes y demoliciones (índice 2010 = 100)."
+
+anual |>
+  pivot_longer(-anio, names_to = "serie", values_to = "cantidad") |>
+  group_by(serie) |>
+  mutate(indice = 100 * cantidad / first(cantidad)) |>
+  ggplot() +
+  aes(x = anio, y = indice, color = serie) +
+  geom_line(linewidth = 1) +
+  geom_point() +
+  scale_color_brewer(palette = "Dark2") +
+  labs(x = NULL, y = "Índice (2010 = 100)", color = NULL)
+```
+
+Al comparar cada zona consigo misma y descontar la estacionalidad y la
+tendencia, la correlación entre demoliciones y avistajes es prácticamente nula,
+también con rezagos de hasta seis meses (@fig-rezagos).
+
+```{r}
+#| label: fig-rezagos
+#| fig-cap: "Correlación de Spearman entre demoliciones y avistajes posteriores, dentro de cada código postal, según el rezago."
+
+ggplot(rezagos) +
+  aes(x = factor(rezago), y = rho) +
+  geom_col(fill = "#D95F02") +
+  geom_hline(yintercept = 0) +
+  scale_y_continuous(limits = c(-1, 1)) +
+  labs(x = "Rezago (meses entre la demolición y el avistaje)",
+       y = "Correlación de Spearman")
+```
+
+### ¿Y la población?
+
+Si las obras no explican los avistajes, ¿qué los acompaña? La matriz de
+correlaciones entre zonas (@fig-matriz) muestra que la variable más asociada
+a los avistajes es la población.
+
+```{r}
+#| label: fig-matriz
+#| fig-cap: "Correlaciones de Spearman entre variables de las zonas postales."
+
+variables <- zonas_tasas |>
+  select(
+    `Avistajes` = ratas,
+    `Avistajes c/10.000 hab.` = tasa_ratas,
+    `Población` = poblacion,
+    `Densidad (hab/km²)` = densidad,
+    `Superficie (km²)` = km2,
+    `Demoliciones c/10.000 hab.` = tasa_demoliciones,
+    `Obras nuevas c/10.000 hab.` = tasa_obras_nuevas
+  )
+
+cor(variables, method = "spearman") |>
+  as_tibble(rownames = "var1") |>
+  pivot_longer(-var1, names_to = "var2", values_to = "rho") |>
+  mutate(var1 = factor(var1, levels = names(variables)),
+         var2 = factor(var2, levels = rev(names(variables)))) |>
+  ggplot() +
+  aes(x = var1, y = var2, fill = rho) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = format(round(rho, 2), decimal.mark = ",")),
+            size = 3) +
+  scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B",
+                       limits = c(-1, 1)) +
+  labs(x = NULL, y = NULL, fill = "Spearman") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+La matriz también explica por qué la correlación entre demoliciones y
+avistajes por habitante es levemente negativa: las zonas con más demoliciones
+por habitante son las menos densas (Spearman
+`r coef_txt(spearman(zonas_tasas$densidad, zonas_tasas$tasa_demoliciones))`),
+típicamente en Queens y Staten Island, donde hay más espacio para construir
+y menos avistajes.
+
+```{r}
+#| label: calculo-poblacion
+#| include: false
+
+# Elasticidad: pendiente de log(avistajes) contra log(población).
+# Una pendiente mayor que 1 indica un crecimiento más que proporcional.
+modelo_pob <- lm(log(ratas) ~ log(poblacion),
+                 data = filter(zonas_tasas, ratas > 0))
+pendiente  <- round(coef(modelo_pob)[2], 2)
+r2         <- round(summary(modelo_pob)$r.squared, 2)
+
+cuartiles_densidad <- zonas_tasas |>
+  mutate(cuartil = ntile(densidad, 4)) |>
+  group_by(cuartil) |>
+  summarise(tasa_mediana = round(median(tasa_ratas)))
+```
+
+Los avistajes acompañan a la población (Spearman `r coef_txt(rho_poblacion)`) y no
+a la superficie (`r coef_txt(rho_superficie)`): una zona grande pero poco poblada
+no registra más ratas. La relación es además más que proporcional. En la
+escala logarítmica de @fig-poblacion la pendiente es `r coef_txt(pendiente)`: si la
+población se duplica, los avistajes crecen algo más que el doble. La población
+sola explica el `r round(100 * r2)` % de la variación entre zonas.
+
+```{r}
+#| label: fig-poblacion
+#| fig-cap: "Avistajes totales según la población de cada zona postal (escala logarítmica)."
+
+grafico_poblacion <- ggplot(filter(zonas_tasas, ratas > 0)) +
+  aes(x = poblacion, y = ratas) +
+  geom_point(aes(color = borough, text = modzcta), alpha = 0.7) +
+  geom_smooth(method = "lm", se = FALSE, color = "grey30", linewidth = 0.6) +
+  scale_x_log10(labels = scales::label_number(big.mark = ".")) +
+  scale_y_log10() +
+  scale_color_brewer(palette = "Dark2") +
+  labs(x = "Población", y = "Avistajes 2010-2017", color = "Distrito")
+
+ggplotly(grafico_poblacion, tooltip = c("text", "x", "y"))
+```
+
+Lo mismo se ve con la densidad (@fig-densidad-tasa): en las zonas más densas
+hay más avistajes **por habitante**. La mediana pasa de
+`r cuartiles_densidad$tasa_mediana[1]` avistajes cada 10.000 habitantes en el
+cuarto de zonas menos densas a `r cuartiles_densidad$tasa_mediana[4]` en el
+cuarto más denso (Spearman `r coef_txt(rho_densidad)`).
+
+```{r}
+#| label: fig-densidad-tasa
+#| fig-cap: "Avistajes cada 10.000 habitantes según la densidad de población de la zona (cuartiles)."
+
+zonas_tasas |>
+  mutate(cuartil = ntile(densidad, 4),
+         cuartil = factor(cuartil, labels = c("1.º (menos densas)", "2.º",
+                                              "3.º", "4.º (más densas)"))) |>
+  ggplot() +
+  aes(x = cuartil, y = tasa_ratas) +
+  geom_boxplot(fill = "#1B9E77", alpha = 0.6) +
+  labs(x = "Cuartil de densidad de población",
+       y = "Avistajes cada 10.000 hab.")
+```
+
+## Discusión {#sec-antecedente}
+
+### La población, el factor que faltaba
+
+El hallazgo central de este trabajo es que la variable que mejor acompaña a
+los avistajes de ratas no es la obra en construcción, sino la población. Esto
+coincide con lo que se observa en el oficio del control de plagas: la rata
+urbana es una especie **sinantrópica**, que vive de los recursos que genera
+el ser humano (residuos, alimentos, refugio en edificios y cloacas). Donde hay
+más personas, y sobre todo más personas por manzana, hay más alimento y
+refugio disponibles.
+
+El análisis de referencia en Kaggle no consideró esta variable. Ese trabajo
+tiene, además, otras limitaciones:
+
+1. **Períodos que no se solapan.** Leyó solo las primeras 100.000 filas de
+   permisos (`nrows = 100000`), que corresponden a 2019, y las comparó con
+   avistajes de 2010 a 2017.
+2. **Conteos crudos por distrito.** Comparó cinco totales, uno por distrito,
+   sin normalizar por población ni superficie. Los distritos más grandes
+   tienen más de todo, y eso basta para que dos variables parezcan ir juntas.
+3. **Sin medidas de asociación.** La conclusión surge de comparar a simple
+   vista dos gráficos de barras y de superponer en un mapa los avistajes con
+   los permisos.
+4. **Permisos en lugar de obras.** Un mismo trabajo tiene varios permisos, y
+   se mezclaron todos los tipos (equipamiento, plomería, carteles), aunque
+   solo las demoliciones y las obras nuevas remueven suelo.
+5. **Supuestos no verificados.** Asumió que un valor vacío en `Residential`
+   significa "no residencial".
+
+### Limitaciones de este trabajo
+
+- **Los avistajes son reclamos, no ratas.** Cada registro es un llamado al
+  311 hecho por una persona. Donde hay más población también hay más
+  observadores, por lo que la asociación con la población es coherente con la
+  sinantropía, pero no la prueba: estos datos no permiten separar "más ratas"
+  de "más gente que las ve y reclama". Una medición independiente, como las
+  inspecciones del Departamento de Salud, permitiría distinguir ambos efectos.
+- **Correlación entre zonas, no causalidad.** Las asociaciones se midieron
+  entre zonas postales y no permiten inferir qué ocurre en cada manzana.
+- **La población es una sola estimación**, posterior al período analizado,
+  por lo que no permite estudiar cambios en el tiempo.
+- **La población no lo explica todo.** Explica alrededor de la mitad de la
+  variación entre zonas; el resto depende de factores no incluidos, como la
+  antigüedad de los edificios, el manejo de residuos o la cantidad de
+  comercios gastronómicos.
+
+## Conclusiones
+
+Los datos no muestran relación entre las obras (demoliciones u obras nuevas)
+y los avistajes de ratas en Nueva York. La asociación aparente con los totales
+desaparece al considerar la población, y la correlación mensual a nivel ciudad
+es espuria, producto de una tendencia creciente común.
+
+Los avistajes sí muestran dos patrones claros. El primero es estacional: se
+duplican entre el invierno y el verano. El segundo es la población: es el
+factor que mejor acompaña a los avistajes, con un efecto más que proporcional
+en las zonas más densas. Esto es coherente con el carácter sinantrópico de la
+rata, aunque no lo prueba: los avistajes son reclamos hechos por personas, por
+lo que más población implica también más observadores. Separar ambos efectos
+requeriría una medición independiente de los reclamos, como las inspecciones
+sanitarias.
+
+## Fuentes
+
+- NYC311, *Rat Sightings*, vía Kaggle:
+  <https://www.kaggle.com/datasets/new-york-city/nyc-rat-sightings>
+- NYC Department of Buildings, *DOB Permit Issuance*, NYC Open Data:
+  <https://data.cityofnewyork.us/Housing-Development/DOB-Permit-Issuance/ipu4-2q9a>
+- NYC DOHMH, *Modified Zip Code Tabulation Areas (MODZCTA)*, NYC Open Data:
+  <https://data.cityofnewyork.us/Health/Modified-Zip-Code-Tabulation-Areas-MODZCTA-/pri4-ifjk>
+- Upadhyaya, S. (2018). *NYC Building Permits: Will you Encounter Rats?*
+  Kaggle:
+  <https://www.kaggle.com/code/sazack/nyc-building-permits-will-you-encounter-rats>
+
